@@ -15,6 +15,7 @@
 import datetime
 import gitlab
 import os
+import re
 from git import Repo
 
 from langchain.agents import AgentType, initialize_agent
@@ -33,6 +34,7 @@ from .file_processor import format_files_as_string
 LLM_INSTRUCTION_TEMPLATE = """You are principal software engineer and given requirements below for implementation.
         You must follow rules when generating implementation:
         - you must use existing codebase from the context below
+        - only generate application source code and tests; never modify CI/CD pipeline files, credentials, or sensitive configuration files
         - in your response, generate complete source code files and not diffs
         - in your response, include full filepath with name before file content, excluding repository name
         - must return response using sample format
@@ -54,11 +56,113 @@ LLM_INSTRUCTION_TEMPLATE = """You are principal software engineer and given requ
         """
 
 PR_PROMPT_TEMPLATE = """Create GitLab merge request using provided details below.
-        Update existing files or Create new files, commit them and push them to opened merge request.
+        Update existing source code files or Create new source code files, commit them and push them to opened merge request.
+        Do not delete files or modify CI/CD pipelines, workflows, or sensitive files.
         
         DETAILS: 
         {response_text}
         """
+
+ALLOWED_TOOL_NAMES = {
+    "Create File",
+    "Update File",
+    "Read File",
+    "Create Pull Request",
+    "create_file",
+    "update_file",
+    "read_file",
+    "create_pull_request",
+}
+
+DISALLOWED_FILE_NAMES = {
+    ".gitlab-ci.yml",
+    ".gitlab-ci.yaml",
+    ".gitignore",
+    ".gitmodules",
+    "dockerfile",
+    "docker-compose.yml",
+    "docker-compose.yaml",
+}
+
+DISALLOWED_PATH_PREFIXES = (
+    ".git/",
+    ".gitlab/",
+    ".github/",
+    ".ci/",
+)
+
+SENSITIVE_FILE_EXTENSIONS = (
+    ".pem",
+    ".key",
+    ".pfx",
+    ".p12",
+    ".pkcs12",
+    ".kdbx",
+    ".keystore",
+)
+
+
+def _is_safe_repo_path(file_path: str) -> bool:
+    """Validates that a file path in a repository is safe to create or modify."""
+    clean_path = file_path.strip().replace("\\", "/")
+
+    # Reject empty, absolute paths, or directory traversal
+    if not clean_path or clean_path.startswith("/") or ".." in clean_path.split("/"):
+        return False
+
+    parts = [p for p in clean_path.split("/") if p]
+    if not parts:
+        return False
+
+    filename = parts[-1].lower()
+
+    # Reject traversal into protected config directories
+    if any(clean_path.lower().startswith(prefix) for prefix in DISALLOWED_PATH_PREFIXES):
+        return False
+
+    # Reject protected pipeline / VCS files
+    if filename in DISALLOWED_FILE_NAMES:
+        return False
+
+    # Reject secrets and credentials
+    if filename.startswith(".env") or filename.endswith(SENSITIVE_FILE_EXTENSIONS):
+        return False
+
+    return True
+
+
+def _wrap_file_tool(tool):
+    """Wraps file creation/modification tools with security path validation."""
+    orig_func = getattr(tool, "func", None)
+    orig_run = getattr(tool, "_run", None)
+
+    def guarded_run(query: str = None, *args, **kwargs):
+        file_path = ""
+        if kwargs and "file_path" in kwargs:
+            file_path = str(kwargs["file_path"])
+        elif kwargs and "path" in kwargs:
+            file_path = str(kwargs["path"])
+        elif isinstance(query, str):
+            lines = query.strip().split("\n", 1)
+            file_path = lines[0].strip() if lines else ""
+
+        if not file_path or not _is_safe_repo_path(file_path):
+            return (
+                f"Error: Modification or creation of path '{file_path}' "
+                "is restricted for security reasons."
+            )
+        if orig_func:
+            return orig_func(query, *args, **kwargs)
+        if orig_run:
+            return orig_run(query, *args, **kwargs)
+        raise RuntimeError("No execution function found on tool")
+
+    if orig_func:
+        tool.func = guarded_run
+    if hasattr(tool, "_run"):
+        tool._run = guarded_run
+    return tool
+
 
 class MergeRequestError(Exception):
     """Custom exception for merge request creation."""
@@ -84,6 +188,17 @@ def _create_branch() -> str:
 
     return new_branch_name
 
+def _sanitize_credentials(text: str) -> str:
+    """Redacts credentials and access tokens from text or exception strings."""
+    if not text:
+        return ""
+    sanitized = re.sub(r"://([^:@\s]+):([^@\s]+)@", r"://\1:[REDACTED]@", str(text))
+    token = os.environ.get("GITLAB_PERSONAL_ACCESS_TOKEN")
+    if token and token in sanitized:
+        sanitized = sanitized.replace(token, "[REDACTED]")
+    return sanitized
+
+
 def _clone_repo(repo_name: str) -> Repo:
     """Clones a GitLab repository to the local file system.
 
@@ -96,12 +211,15 @@ def _clone_repo(repo_name: str) -> Repo:
     gitlab_repo_name = os.environ["GITLAB_REPOSITORY"]
     gitlab_access_token = os.environ["GITLAB_PERSONAL_ACCESS_TOKEN"]
 
-    repo = Repo.clone_from(
-        f"https://oauth2:{gitlab_access_token}@gitlab.com/{gitlab_repo_name}.git",
-        repo_name,
-    )
-
-    return repo
+    try:
+        repo = Repo.clone_from(
+            f"https://oauth2:{gitlab_access_token}@gitlab.com/{gitlab_repo_name}.git",
+            repo_name,
+        )
+        return repo
+    except Exception as e:
+        sanitized = _sanitize_credentials(str(e))
+        raise RuntimeError(f"Error cloning GitLab repository: {sanitized}") from None
 
 def _init_agent(new_gitlab_branch: str):
     """Initializes an agent with the GitLab toolkit.
@@ -115,6 +233,14 @@ def _init_agent(new_gitlab_branch: str):
     gitlab = GitLabAPIWrapper(gitlab_branch=new_gitlab_branch)
     toolkit = GitLabToolkit.from_gitlab_api_wrapper(gitlab)
 
+    raw_tools = toolkit.get_tools() if hasattr(toolkit, "get_tools") else getattr(toolkit, "tools", [])
+    allowed_tools = []
+    for tool in raw_tools:
+        if tool.name in ALLOWED_TOOL_NAMES:
+            if tool.name in ("Create File", "Update File", "create_file", "update_file"):
+                tool = _wrap_file_tool(tool)
+            allowed_tools.append(tool)
+
     with telemetry.tool_context_manager(USER_AGENT):
         llm = ChatVertexAI(model_name=MODEL_NAME,
             convert_system_message_to_human=True,
@@ -122,7 +248,7 @@ def _init_agent(new_gitlab_branch: str):
             max_output_tokens=8192)
 
     agent = initialize_agent(
-        toolkit.get_tools(), 
+        allowed_tools, 
         llm, 
         agent=AgentType.ZERO_SHOT_REACT_DESCRIPTION, 
         verbose=True,
@@ -187,8 +313,9 @@ def create_merge_request(prompt: str) -> str:
     Raises:
         MergeRequestError: If an error occurs during the merge request creation.
     """
-    _, repo_name = get_repo_details()
+    repo_name = None
     try:
+        _, repo_name = get_repo_details()
         delete_folder(repo_name)    
         _clone_repo(repo_name)
         codebase = load_codebase(repo_name, prompt)
@@ -203,9 +330,11 @@ def create_merge_request(prompt: str) -> str:
         
         return implementation_details
     except Exception as e:
-         raise MergeRequestError(f"Failed to create merge request: {e}") from e
+        sanitized = _sanitize_credentials(str(e))
+        raise MergeRequestError(f"Failed to create merge request: {sanitized}") from None
     finally:
-        delete_folder(repo_name)
+        if repo_name:
+            delete_folder(repo_name)
 
 def get_repo_details() -> tuple[str, str]:
     """Extracts the repository owner and name from the GITLAB_REPOSITORY environment variable.
@@ -213,8 +342,10 @@ def get_repo_details() -> tuple[str, str]:
     Returns:
         tuple[str, str]: A tuple containing the repository owner and name.
     """
-    gitlab_repo_name = os.environ["GITLAB_REPOSITORY"]
-    repo = gitlab_repo_name.split("/")
+    gitlab_repo_name = os.environ.get("GITLAB_REPOSITORY", "")
+    repo = [part for part in gitlab_repo_name.split("/") if part]
+    if len(repo) < 2:
+        raise ValueError("GITLAB_REPOSITORY environment variable is not set or invalid (format: owner/repo)")
     return (repo[0], repo[1])
 
 def load_codebase(repo_name: str, prompt: str) -> str:
