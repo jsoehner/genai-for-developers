@@ -15,7 +15,7 @@ google-cloud-secret-manager==2.20.0
 google-crc32c==1.5.0
 
 rich==13.7.1
-json-repair==0.23.1
+json-repair==0.60.1
 PyGithub==2.5.0
 
 pytest==8.3.5
